@@ -2,7 +2,7 @@
 name: video-transcribe
 description: "将本地音视频转录为 SRT，或翻译已有 SRT；不用于下载 URL 媒体或润色已有字幕。"
 allowed-tools: [Read, Write, Edit, Bash, Glob, Grep, Question, Task, Skill, WebSearch]
-version: 3.1.0
+version: 3.1.1
 ---
 
 # video-transcribe
