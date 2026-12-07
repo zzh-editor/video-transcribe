@@ -76,6 +76,16 @@ Groq 官方文档明确建议大音频分片（chunking）后独立处理再合�
   --engine groq
 ```
 
+中文不要沿用上面的英文参数。中文行长按成片排版给：横屏 1080p 约 25，9:16 约 17；不传时中文默认 15 字、3000ms。
+
+```bash
+"<PYTHON_EXECUTABLE>" scripts/transcribe.py "<output_dir>/tmp/groq_input.<ext>" \
+  --output "<output_dir>/tmp/raw.srt" \
+  --language zh --max-line-length 25 --engine groq
+```
+
+中文用 `--max-line-length 60 --max-line-ms 6000` 会保留 40–50 字长句，只有异常段才会重切，断句和后续字幕排版都会出问题。标点清理不在本技能内，由 `srt-enhancer` 的 `depunct` 负责。
+
 首次使用且 `GROQ_API_KEY` 未设置时，在 Agent 会话中请求密钥一次；收到后自动写入技能目录 `.env`，设为仅当前用户可读写，后续转录自动载入。密钥不得回显或写入日志。`.env` 不进入 Git；复制技能到其他设备时，需通过安全渠道随目录复制该文件。
 
 ### Groq 后处理约束
