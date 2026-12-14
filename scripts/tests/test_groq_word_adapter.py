@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from groq_word_adapter import (
     _AudioEnergy,
+    _snap_word_spans,
     _assign_words_to_segments,
     _build_char_time_map,
     _check_coverage,
@@ -653,6 +654,54 @@ class TestAudioEnergy(unittest.TestCase):
         points = [(i * 0.04, v) for i, v in enumerate([100, 100, 4000, 100, 100])]
         out = _median_smooth(points, 3)
         self.assertLess(out[2][1], 200)
+
+
+class TestSnapWordSpans(unittest.TestCase):
+    """Groq fills word spans to the next word's start, so gaps read as 0.
+    Snapping restores the silence as a real gap before pause rules run."""
+
+    class _StubEnergy:
+        def __init__(self, frames):
+            self._frames = frames
+
+        def profile(self, t0, t1):
+            return [(t, v) for t, v in self._frames if t0 <= t < t1]
+
+        def _threshold(self):
+            return 500.0
+
+    def _energy(self):
+        # 0.0-0.6s speech, 0.6-1.4s silence, 1.4-2.0s speech (40ms frames)
+        frames = []
+        for i in range(50):
+            t = round(i * 0.04, 3)
+            frames.append((t, 3000.0 if t < 0.6 or t >= 1.4 else 100.0))
+        return self._StubEnergy(frames)
+
+    def test_recovers_pause_between_filled_spans(self):
+        words = [{"word": "青", "start": 0.0, "end": 1.0},
+                 {"word": "苔", "start": 1.0, "end": 2.0}]
+        out = _snap_word_spans(words, self._energy())
+        gap = out[1]["start"] - out[0]["end"]
+        self.assertAlmostEqual(out[0]["end"], 0.6, delta=0.05)
+        self.assertAlmostEqual(out[1]["start"], 1.4, delta=0.05)
+        self.assertGreater(gap, 0.7)
+
+    def test_tight_spans_are_left_alone(self):
+        words = [{"word": "青", "start": 0.0, "end": 0.04},
+                 {"word": "苔", "start": 0.04, "end": 0.08}]
+        out = _snap_word_spans(words, self._energy())
+        self.assertEqual(out, words)
+
+    def test_silent_span_keeps_original_times(self):
+        words = [{"word": "嗯", "start": 0.7, "end": 1.2}]
+        out = _snap_word_spans(words, self._energy())
+        self.assertEqual(out[0]["start"], 0.7)
+        self.assertEqual(out[0]["end"], 1.2)
+
+    def test_without_energy_returns_input(self):
+        words = [{"word": "青", "start": 0.0, "end": 1.0}]
+        self.assertEqual(_snap_word_spans(words, None), words)
 
 
 class TestMergeEnglishPhraseBoundary(unittest.TestCase):

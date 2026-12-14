@@ -21,6 +21,7 @@
 - **words 为顶层数组**（不嵌入 segment），单字级时间戳（中文按字）。
 - **Groq 词级时间戳存在"静音填充"**：词的 span 会被延伸到下一词 start，单个 CJK 字可标 7-17s（实测 `然后`7s、`这`17s）。词级 gap 因此不可全信。
 - **窗口边界无缝**：segment 常前后紧贴（next.start == prev.end），真实停顿被吞。
+- **词 span 被拉伸填满静默**：相邻词 gap 塌成 0，停顿规则失效。给定音频时由 `_snap_word_spans` 逐词向内吸附，把停顿还原成真实 gap（见 `segmentation-internals.md` §5.5）。
 - 提供 quality metrics：`no_speech_prob` / `avg_logprob` / `compression_ratio`（resolution 在 segment 层）。
 
 ### groq_word_adapter 主流程

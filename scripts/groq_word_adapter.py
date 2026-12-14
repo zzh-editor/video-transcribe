@@ -590,6 +590,47 @@ class _AudioEnergy:
             self._tmp_wav = None
 
 
+def _snap_word_spans(words: list[dict], energy, min_dur: float = 0.06,
+                     min_saving: float = 0.08) -> list[dict]:
+    """Pull each word's span back to the speech inside it.
+
+    Groq stretches a word's end to the next word's start, so consecutive word
+    gaps collapse to ~0 and every pause rule downstream (natural breaks,
+    _score_gap's pause bonus, crumb gaps) goes blind. Moving both edges to the
+    first/last above-threshold frame restores the silence as a real gap.
+    Only shrinks, never grows: a span with no speech keeps its original times.
+    """
+    if not words or energy is None:
+        return words
+    step = _ENERGY_FRAME_S
+    t0 = max(0.0, words[0]["start"] - step)
+    prof = _median_smooth(energy.profile(t0, words[-1]["end"] + step), _SMOOTH_K)
+    if not prof:
+        return words
+    thr = energy._threshold()
+    on = [v >= thr for _, v in prof]
+    out: list[dict] = []
+    prev_end = None
+    for w in words:
+        orig = dict(w)
+        i0 = max(0, int(round((w["start"] - t0) / step)))
+        i1 = min(len(on), int(round((w["end"] - t0) / step)) + 1)
+        idx = [i for i in range(i0, i1) if on[i]]
+        if idx and (idx[-1] - idx[0] + 1) * step >= _ENERGY_MIN_BLOCK_S:
+            ns = max(w["start"], round(t0 + idx[0] * step, 3))
+            ne = min(w["end"], round(t0 + idx[-1] * step + step, 3))
+            if ne - ns >= min_dur and (ns - w["start"] >= min_saving
+                                       or w["end"] - ne >= min_saving):
+                w = dict(w, start=ns, end=ne)
+        if prev_end is not None and w["start"] < prev_end:
+            w = dict(w, start=prev_end)
+            if w["end"] - w["start"] < 0.04:
+                w = orig
+        out.append(w)
+        prev_end = w["end"]
+    return out
+
+
 def _main_speech_cluster(clusters: list[tuple[float, float]], seg_start: float) -> tuple[float, float] | None:
     """Pick the speech cluster that follows the longest silence gap.
 
@@ -1286,10 +1327,13 @@ def refine_groq_segments(
       inter-segment silence reappears.
     - When ``full_segment`` is True every segment WITH usable word timestamps
       is passed through the scoring engine (not just abnormal ones).
+    - When ``audio_path`` is given, each word's span is first trimmed to the
+      speech it covers (``_snap_word_spans``), so the pauses Groq's
+      silence-filled spans hide become real gaps again.
     - Finally, runs of adjacent tiny crumbs are merged back together and
       overlaps are repaired.
     """
-    energy = _AudioEnergy(audio_path) if audio_path and regions is None else None
+    energy = _AudioEnergy(audio_path) if audio_path else None
 
     def _speech_clusters(t0: float, t1: float) -> list[tuple[float, float]]:
         if regions is not None:
@@ -1308,6 +1352,11 @@ def refine_groq_segments(
         if len(pre) != len(segments):
             segments = pre
     assigned = _assign_words_to_segments(top_words, segments)
+    # Groq fills each word's span up to the next word's start, which zeroes
+    # every inter-word gap. Restore them from the audio before any pause-based
+    # rule (natural breaks, force-split, crumb gaps) reads a gap.
+    if energy is not None:
+        assigned = [_snap_word_spans(ws, energy) for ws in assigned]
     out = []
     for seg_idx, seg in enumerate(segments):
         seg_words = assigned[seg_idx]

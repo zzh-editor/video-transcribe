@@ -232,12 +232,15 @@ def _segment_words(
     #                   breaks before these words on fairly long lines.
     strong_breaks: set[int] = set()
     semantic_breaks: set[int] = set()
+    gap_breaks: set[int] = set()
     for i in range(1, n):
         gap = words[i]["start"] - words[i - 1]["end"]
         left_char = words[i - 1]["word"].strip()[-1:] if words[i - 1]["word"].strip() else ""
         right_word = words[i]["word"].strip().lower()
-        if (left_char and left_char[0] in STRONG_PUNCT) or gap >= pause_threshold:
+        if left_char and left_char[0] in STRONG_PUNCT:
             strong_breaks.add(i)
+        elif gap >= pause_threshold:
+            gap_breaks.add(i)
         elif (right_word in SEMANTIC_START
                 and left_char not in _SEMANTIC_START_BLOCKED_PREFIX):
             semantic_breaks.add(i)
@@ -250,6 +253,7 @@ def _segment_words(
         best_end = start + 1
         pending_break = None      # earliest strong break; wait for line to grow
         pending_semantic = None   # earliest semantic break; needs longer line
+        pending_gap = None        # earliest pause-only break; needs a full line
 
         for end in range(start + 1, n + 1):
             chunk = words[start:end]
@@ -261,6 +265,8 @@ def _segment_words(
             # can be superseded by a later, now-long-enough candidate.
             if end in strong_breaks and pending_break is None:
                 pending_break = end
+            if end in gap_breaks and pending_gap is None:
+                pending_gap = end
             if end in semantic_breaks:
                 pending_semantic = end
 
@@ -280,6 +286,17 @@ def _segment_words(
                 if (pre_chars >= _DEFAULT_MIN_LINE_CHARS
                         and pre_chars <= max_chars and pre_dur <= max_dur):
                     best_end = pending_break
+                    break
+
+            # A pause with no punctuation is weaker evidence than a comma or
+            # full stop: it only wins once the line is already comfortable,
+            # otherwise it cuts a 7-char line before the real "？" two words on.
+            if pending_gap is not None:
+                pre_chars = _chars(words[start:pending_gap])
+                pre_dur = words[pending_gap - 1]["end"] - words[start]["start"]
+                if (_PREFERRED_MAX_CHARS <= pre_chars <= max_chars
+                        and pre_dur <= max_dur):
+                    best_end = pending_gap
                     break
 
             # Still within limits — keep accumulating

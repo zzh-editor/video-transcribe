@@ -395,6 +395,22 @@ class TestRefineSegments(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["text"], "我们现在因为时间很紧")
 
+    def test_early_pause_does_not_outrank_later_question_mark(self):
+        # Real gaps (post energy snap) put a 320ms pause after "材质," at 7
+        # chars. That weak break must not take the pending slot and hide the
+        # "？" two words later, or the cue splits as "第一个是材质,".
+        words = [
+            _ws("第一", 0.0, 0.2), _ws("个", 0.2, 0.3), _ws("是", 0.3, 0.4),
+            _ws("材", 0.4, 0.6), _ws("质,", 0.6, 0.8),
+            _ws("第二", 1.12, 1.3), _ws("个", 1.3, 1.4), _ws("是", 1.4, 1.5),
+            _ws("什么?", 1.5, 1.8),
+            _ws("第二", 1.8, 2.0), _ws("个", 2.0, 2.1), _ws("是", 2.1, 2.2),
+            _ws("PC", 2.2, 2.4), _ws("G。", 2.4, 2.6),
+        ]
+        out = _segment_words(words, max_chars=15, max_dur=3.0,
+                             pause_threshold=0.15)
+        self.assertEqual(out[0]["text"], "第一个是材质,第二个是什么?")
+
 
 if __name__ == "__main__":
     unittest.main()

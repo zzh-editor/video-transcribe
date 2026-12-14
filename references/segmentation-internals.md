@@ -16,15 +16,16 @@
 #### 1a. 自然断点（`natural_breaks`）
 
 在词间停顿 ≥ 阈值时标记，覆盖以下来源：
-- **静音停顿**：`words[i].start - words[i-1].end >= pause_threshold`（中文 300ms，英文 500ms）
-- **强标点结尾**：左词末尾字符为 `。！？.?!…`（标点奖励在评分中叠加）
+- **强标点结尾**：左词末尾字符为 `。！？.?!…`，行内 ≥8 字即可断
+- **弱标点/纯停顿**：`words[i].start - words[i-1].end >= pause_threshold`（中文 300ms，英文 500ms）。这类断点证据弱于标点，需要行达到 15 字（`_PREFERRED_MAX_CHARS`）才生效——否则会出现"第一个是材质,"（7 字）抢在"第二个是什么?"（13 字）前面断句的情况
+
+两类断点分开记账：首个断点若过早（行太短）不会占住位置，后面的合格断点仍可生效。
 
 #### 1b. `pending_break` 延迟断点机制
 
-自然断点出现在行过短（`chunk_chars < _DEFAULT_MIN_LINE_CHARS=8`）时，不立即切分，而是记录位置；当行长度达到 `max_chars // 2` 时，使用最早记录的自然断点位置切分。此机制保证：
-- 不因短行过早切分
-- 不会错过自然断点
-- 保留最早的自然停顿位置（不覆盖）
+断点在行过短（`chunk_chars < 8`）时不立即切分，而是记录位置；当行长度达标时使用最早记录的断点切分。强标点断点和停顿断点各记各的（`pending_break` / `pending_gap`），避免一个过早的弱断点占住槽位、让后面本该生效的强断点失效（实测真实 gap 下会把 "…是材质,|第二个是什么?" 断错）。
+
+保留最早的自然停顿位置（不覆盖）。
 
 #### 1c. 溢出评分 `_score_gap`
 
@@ -129,8 +130,13 @@ Groq `whisper-large-v3` 的 `verbose_json` 响应在顶层提供字符级 `words
 
 相邻满足 `_is_ascii_ident`（全 ASCII 字母/数字/`+#-_.&/`）的单元合并为单个 token，防止 `C++`、`NBA 2K`、`Dynamic Hair Pipeline` 被中间拆分。
 
-### 6. 异常检测 `_is_abnormal` + 静默硬切触发 `_should_force_split`
+### 5.5 词 span 能量吸附 `_snap_word_spans`
 
+`refine_groq_segments` 拿到 words 后、任何断句规则之前，逐词把 span 收缩到自己覆盖的语音上（40ms 帧、`_threshold` 整文件分位阈值、中值滤波；首尾各向外只收不扩，至少省 80ms 才动，最小保留 60ms，强制时间单调）。原因：Groq 把词的 end 拉到下一词 start，词间 gap 恒为 0，自然断点、`_score_gap` 的停顿加分、碎片合并的 gap 判定全部失灵。
+
+实测（100s 口播、424 words）：吸附后恢复 8 处 ≥0.3s 停顿，全部落在独立的 10ms 静音检测区间内，词时长均值 0.259s → 0.244s。整段文本不变，仅个别 cue 边界收紧 0.1-0.6s。需要音频；`replay_postprocess.py --audio` 可离线重放。
+
+### 6. 异常检测 `_is_abnormal` + 静默硬切触发 `_should_force_split`
 去空白字符数 > `max_chars` 或 duration（ms）> `max_line_ms` 时判定为异常；正常段若最大词隙 `_max_internal_gap > 0.80s`（`_SILENCE_SPLIT_GAP_S`）亦判定需强制切（实测 W6 19 处跨 1.5-16s 静默的正常段由此捕获）。传入 VAD 语音地图（`vad_map.SpeechRegions`）时，段内 VAD gap ≥0.80s 也触发强制切——Groq 会把词 span 拉伸到填满静默，词间隙在这些位置塌缩为 0，只有 VAD 能看见真实停顿。异常/强制切均走 `_split_seg_with_words()`。
 
 VAD 硬切切点由 `_vad_split_indices` 计算：取第一个中点落在 gap 中点之后的词为右片首词，跨隙词归左片；`_split_at_silence` 把 VAD 切点与词隙切点合并去重，片间裁掉拉伸越界部分保留 150ms 间隙（`_OVERLAP_EPS_S`）。

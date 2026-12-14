@@ -56,8 +56,9 @@ Groq 官方文档明确建议大音频分片（chunking）后独立处理再合�
 - **术语听错**：游戏美术词汇偶发错字（低模→DMOD、check action→我查一下）。领域词汇表可经 `--prompt` 传入，但中文 instruction prompt 有在静默窗被念成幻觉语音的先例（分片后静默近零、风险下降，仍需 A/B 实测后再启用）。
 - **繁体偶发**（~1.6% 条目）：`--language zh` 下 Groq 解码器可能输出繁体（"這邊的話…"）。现已默认注入简体引导 prompt（`ZH_SIMPLIFIED_PROMPT`，与本地引擎 `INITIAL_PROMPT_ZH` 同文），把简体锚定提前到 Groq 阶段；剩余漏网繁体仍交由润色阶段（srt-enhancer）统一简体。用户显式传 `--prompt` 时不叠加引导句。
 - **极短轻声词**：孤立 "OK/对不起" 类 <0.5s 词偶尔被服务端 VAD 丢弃，audit sidecar 与人工校对可补。
-2. **静默硬切**（`groq_word_adapter._vad_split_indices`）：Groq 会把词的 span 拉伸到填满静默，词间隙扫描看不见真实停顿；VAD gap ≥0.8s 处强制切分，跨隙词归左片，片间保留 150ms 间隙。
-3. **碎片合并**（`_crumb_gap`）：合并判定优先用 VAD 语音区间的真实 speech-to-speech 间距，其次词时间戳，再次 RMS 能量。
+2. **词 span 能量收缩**（`_snap_word_spans`）：Groq 会把词的 span 拉伸到填满静默（单个 CJK 字可标 7-17s），相邻词 gap 因此塌成 0，所有停顿规则全部失效。给定 `audio_path` 时先对每个词做只向内收缩的能量吸附（40ms 帧、整文件分位阈值、最少省 80ms 才动、保单调），把 0.15-0.8s 的停顿还原成真实 gap；吸附后再进入 `_split_seg_with_words`，自然断点、`_score_gap` 停顿加分、碎片 gap 才看得到真实停顿。
+3. **静默硬切**（`groq_word_adapter._vad_split_indices`）：VAD gap ≥0.8s 处强制切分，跨隙词归左片，片间保留 150ms 间隙。
+4. **碎片合并**（`_crumb_gap`）：合并判定优先用 VAD 语音区间的真实 speech-to-speech 间距，其次词时间戳，再次 RMS 能量。
 
 `min_gap_s=0.6` 以下的停顿合并为同一语音区，不参与断句。依赖缺失（`silero-vad-notorch`/`onnxruntime`）或解码失败时打印 warning 并降级为原词间隙启发式，转录不中断。`vad_map.py` 可独立运行：
 
@@ -92,7 +93,7 @@ Groq 官方文档明确建议大音频分片（chunking）后独立处理再合�
 
 - API 服务端处理 VAD，不做本地分片；本地 VAD 仅做后处理语音地图（见上文"本地 VAD 语音地图"）。
 - 中文 words 为字符级，由 `groq_word_adapter.py` 用 jieba 聚词。
-- 中文异常段按 `char_count > max_chars` 或 `duration > max_line_ms` 切分；正常段在词间隙 **≥0.80s** 或 VAD gap ≥0.80s 时强制切分，否则只收缩静默边界。静默边缘在局部能量比低于 0.4 且可收缩至少 0.8s 时调整；首尾 padding 为 0.2s；有 VAD 地图时 wordless 段直接用语音区间定位主语音块，不再走能量扫描。
+- 中文异常段按 `char_count > max_chars` 或 `duration > max_line_ms` 切分；正常段在词间隙 **≥0.80s** 或 VAD gap ≥0.80s 时强制切分，否则只收缩静默边界。静默边缘在局部能量比低于 0.4 且可收缩至少 0.8s 时调整；首尾 padding 为 0.2s；有 VAD 地图时 wordless 段直接用语音区间定位主语音块。词 span 吸附用的能量对象在有 VAD 地图时同样会建（两者用途不同：VAD 管 ≥0.8s 硬切与 wordless 段，能量管词边界）。
 - `_deoverlap()` 修正相邻条目重叠，保留 150ms 安全间隙（`groq_word_adapter.py` 的 `_OVERLAP_EPS_S = 0.15`）；`_absorb_isolated_crumbs()` 只把无缝衔接的孤立短词吸收到邻段，不跨明显停顿。
 - 缺失 words、时间无效或覆盖率不足时按 segment 回退，不能伪造词级时间。
 - `--full-segment` 是 Groq 专用调试选项，会对所有 segments 强制评分重切；默认不要启用，A/B 比较时才临时使用并验证。
