@@ -1,702 +1,1024 @@
 #!/usr/bin/env python3
-"""
-Transcribe audio to SRT using Whisper with optional VAD pre-splitting and
-MMS_FA forced alignment post-processing.
+"""CLI entrypoint and orchestrator for video-transcribe.
 
-Pipeline:
-    VAD pre-split (Silero VAD for mlx, vad_filter for faster-whisper)
-    → Whisper transcription per chunk
-    → Optional MMS_FA CTC forced alignment (corrects segment boundaries)
-    → refine_segments (semantic refinement)
-
-Usage:
-    python3 scripts/transcribe.py <audio.wav> [options]
+Uses only Python 3.10+ stdlib plus system ffmpeg/ffprobe.
 """
+
+from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
-import platform
-import sys
-import time
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import audio_pipeline as ap  # noqa: E402
+import groq_client as gc  # noqa: E402
+import subtitle_format as sf  # noqa: E402
+
+SCHEMA_VERSION = "1.0"
+PIPELINE_VERSION = "1.0"
+OVER_QUOTA_LIMIT_S = 7200.0
+DROP_WARN_RATIO = 0.15
+TRIM_WARN_RATIO = 0.85
+CACHE_LRU_KEEP = 10
+SAMPLE_CHUNK_BYTES = 65536
+FULL_HASH_THRESHOLD = SAMPLE_CHUNK_BYTES * 3  # 192 KB
+
+OUT_OF_SCOPE_SUFFIXES = {".srt", ".vtt", ".ass", ".ssa", ".sub", ".lrc", ".txt", ".json", ".md"}
+URL_PREFIXES = ("http://", "https://", "ftp://", "rtsp://", "rtmp://", "file://")
+
+ASSETS_DIR = SCRIPT_DIR.parent / "assets"
+T2S_MAP_PATH = ASSETS_DIR / "t2s_map.json"
 
 
-# ── Constants ──────────────────────────────────────────────────────
-
-INITIAL_PROMPT_ZH = "以下是普通话的句子，使用简体中文书写。"
-
-
-# ── Helpers ────────────────────────────────────────────────────────
-
-def format_timestamp(seconds: float) -> str:
-    total_ms = max(0, int(round(seconds * 1000)))
-    h, remainder = divmod(total_ms, 3_600_000)
-    m, remainder = divmod(remainder, 60_000)
-    s, ms = divmod(remainder, 1000)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
 
-def _load_groq_api_key(env_file: Path | None = None) -> str | None:
-    if os.environ.get("GROQ_API_KEY"):
-        return os.environ["GROQ_API_KEY"]
+def _log_err(msg: str, secret: str | None = None) -> None:
+    print(gc.redact_secret(msg, secret), file=sys.stderr)
 
-    path = env_file or Path(__file__).resolve().parent.parent / ".env"
+
+def _set_private_mode(path: Path, is_dir: bool) -> None:
+    if os.name == "nt":
+        return
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        os.chmod(ap.fs_path(path), 0o700 if is_dir else 0o600)
     except OSError:
-        return None
-
-    for line in lines:
-        name, separator, value = line.partition("=")
-        if separator and name.strip() == "GROQ_API_KEY":
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            if value:
-                os.environ["GROQ_API_KEY"] = value
-                return value
-            return None
-    return None
-
-
-def get_pause_threshold(language: str | None) -> float:
-    if language and language.startswith(("zh", "ja", "ko")):
-        return 0.3
-    return 0.5
-
-
-def get_model_path() -> str:
-    skill_dir = Path(__file__).resolve().parent.parent
-    models_dir = skill_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    return str(models_dir)
-
-
-def get_audio_duration(path: str) -> float:
-    """Quickly estimate audio duration via ffprobe (no torch dependency)."""
-    import subprocess, json
-    cmd = [
-        "ffprobe", "-v", "quiet", "-print_format", "json",
-        "-show_streams", path,
-    ]
-    try:
-        data = json.loads(subprocess.check_output(cmd))
-        for stream in data.get("streams", []):
-            dur = stream.get("duration")
-            if dur:
-                return float(dur)
-    except Exception:
-        pass
-    return 0.0
-
-
-# ── Raw segment processing ─────────────────────────────────────────
-
-def _normalize_segments(segments: list) -> list[dict]:
-    quality_keys = ("no_speech_prob", "avg_logprob", "compression_ratio",
-                    "temperature", "tokens")
-    out = []
-    for seg in segments:
-        if isinstance(seg, dict):
-            normalized = {
-                "start": seg.get("start", 0.0),
-                "end": seg.get("end", 0.0),
-                "text": seg.get("text", "").strip(),
-                "words": list(seg.get("words", [])),
-            }
-            normalized.update({k: seg[k] for k in quality_keys if k in seg})
-            out.append(normalized)
-        else:
-            words = getattr(seg, "words", None) or []
-            normalized = {
-                "start": getattr(seg, "start", 0.0),
-                "end": getattr(seg, "end", 0.0),
-                "text": getattr(seg, "text", "").strip(),
-                "words": list(words),
-            }
-            for key in quality_keys:
-                value = getattr(seg, key, None)
-                if isinstance(value, (int, float, list, tuple)):
-                    normalized[key] = value
-            out.append(normalized)
-    return out
-
-
-# ── VAD (Silero VAD for mlx) ───────────────────────────────────────
-
-def _vad_split_mlx(audio_path: str, min_segment_s: float = 1.0,
-                   merge_gap_s: float = 1.0) -> list[dict]:
-    """Split audio into VAD-based speech segments. Returns list of (start, end) in seconds."""
-    import soundfile as sf
-    import numpy as np
-
-    audio_np, sr = sf.read(audio_path, dtype='float32')
-    if audio_np.ndim > 1:
-        audio_np = audio_np.mean(axis=1)
-    audio_len = len(audio_np)
-
-    try:
-        from silero_vad_notorch import load_silero_vad, get_speech_timestamps
-        vad_model = load_silero_vad(onnx=True)
-        speech_segs = get_speech_timestamps(
-            audio_np, vad_model,
-            sampling_rate=sr,
-            threshold=0.5,
-            min_speech_duration_ms=int(min_segment_s * 1000),
-            min_silence_duration_ms=500,
-            return_seconds=True,
-        )
-    except Exception as e:
-        print(f"warning: Silero VAD failed ({e}), falling back to full audio", file=sys.stderr)
-        return [{"start": 0.0, "end": audio_len / sr}]
-
-    if not speech_segs:
-        return [{"start": 0.0, "end": audio_len / sr}]
-
-    merged = [speech_segs[0]]
-    for seg in speech_segs[1:]:
-        if seg['start'] - merged[-1]['end'] < merge_gap_s:
-            merged[-1]['end'] = seg['end']
-        else:
-            merged.append(seg)
-
-    filtered = [s for s in merged if s['end'] - s['start'] >= min_segment_s]
-    return filtered if filtered else [{"start": 0.0, "end": audio_len / sr}]
-
-
-def _transcribe_vad_chunks(audio_path: str, model_name: str, language: str | None,
-                            merge_gap_s: float = 1.0) -> list[dict]:
-    """Transcribe audio by splitting into VAD chunks and transcribing each independently."""
-    import mlx_whisper
-    import numpy as np
-    import soundfile as sf
-
-    audio_np, sr = sf.read(audio_path, dtype='float32')
-
-    speech_segs = _vad_split_mlx(audio_path, merge_gap_s=merge_gap_s)
-    print(f"vad: {len(speech_segs)} speech segments", file=sys.stderr)
-
-    all_segments = []
-    for i, vs in enumerate(speech_segs):
-        chunk_start = int(vs['start'] * 16000)
-        chunk_end = int(vs['end'] * 16000)
-        chunk = audio_np[chunk_start:chunk_end]
-
-        if len(chunk) < 16000 * 0.3:
-            continue
-
-        try:
-            result = mlx_whisper.transcribe(
-                chunk,
-                path_or_hf_repo=model_name,
-                language=language,
-                word_timestamps=True,
-                initial_prompt=INITIAL_PROMPT_ZH if language and language.startswith("zh") else None,
-                logprob_threshold=-1.0,
-                no_speech_threshold=0.6,
-            )
-            for seg in result.get("segments", []):
-                seg["start"] += vs['start']
-                seg["end"] += vs['start']
-                all_segments.append(seg)
-            print(f"  chunk {i+1}/{len(speech_segs)} [{vs['start']:.1f}-{vs['end']:.1f}s] "
-                  f"→ {len(result.get('segments', []))} segs", file=sys.stderr)
-        except Exception as e:
-            print(f"  chunk {i+1} [{vs['start']:.1f}-{vs['end']:.1f}s] failed: {e}",
-                  file=sys.stderr)
-
-    if not all_segments:
-        print("vad: no segments produced, falling back to full audio", file=sys.stderr)
-        result = mlx_whisper.transcribe(
-            audio_np, path_or_hf_repo=model_name,
-            language=language, word_timestamps=True,
-            initial_prompt=INITIAL_PROMPT_ZH if language and language.startswith("zh") else None,
-            logprob_threshold=-1.0,
-            no_speech_threshold=0.6,
-        )
-        all_segments = result.get("segments", [])
-
-    all_segments.sort(key=lambda s: s.get("start", 0))
-    return all_segments
-
-
-# ── Shared post-processing ─────────────────────────────────────────
-
-def _postprocess(segments: list[dict], max_line_length: int, max_line_ms: int,
-                 cleanup_audit: list[dict] | None = None) -> list[dict]:
-    """Shared refine + cleanup pipeline for both mlx and faster-whisper."""
-    if not segments:
-        return segments
-    raw_count = len(segments)
-    source_segments = segments
-    out = segments
-    try:
-        from refine_segments import refine as refine_segs
-        before = len(out)
-        out = refine_segs(out, max_chars=max_line_length, max_line_ms=max_line_ms)
-        if len(out) != before:
-            print(f"refine_segments: {before} → {len(out)} segments (semantic + length split)",
-                  file=sys.stderr)
-    except ImportError:
-        print("refine_segments not available, skipping", file=sys.stderr)
-    except Exception as e:
-        print(f"refine_segments error ({e}), skipping", file=sys.stderr)
-
-    quality_keys = ("no_speech_prob", "avg_logprob", "compression_ratio",
-                    "temperature", "tokens")
-    for refined in out:
-        sources = [
-            {"start": source.get("start"), "end": source.get("end"),
-             **{k: source[k] for k in quality_keys if k in source}}
-            for source in source_segments
-            if source.get("start", 0) < refined.get("end", 0)
-            and source.get("end", 0) > refined.get("start", 0)
-            and any(k in source for k in quality_keys)
-        ]
-        if sources:
-            refined["source_quality"] = sources[0] if len(sources) == 1 else sources
-
-    try:
-        from cleanup_segments import cleanup as cleanup_segs
-        before_c = len(out)
-        out = cleanup_segs(out, audit=cleanup_audit)
-        if len(out) != before_c:
-            print(f"cleanup_segments: {before_c} → {len(out)} segments (removed empty/duplicate)",
-                  file=sys.stderr)
-    except ImportError:
-        print("cleanup_segments not available, skipping", file=sys.stderr)
-    except Exception as e:
-        print(f"cleanup_segments error ({e}), skipping", file=sys.stderr)
-
-    print(f"segments: {raw_count} raw segs → {len(out)} segments", file=sys.stderr)
-    return out
-
-
-# ── Transcribe backends ────────────────────────────────────────────
-
-def transcribe_mlx(audio_path: str, model_name: str, language: str | None,
-                   max_line_length: int, pause_threshold: float,
-                   max_line_ms: int, vad: bool = False,
-                   cleanup_audit: list[dict] | None = None) -> list[dict]:
-    models_dir = get_model_path()
-    os.environ["HF_HOME"] = models_dir
-    os.environ["XDG_CACHE_HOME"] = str(Path(models_dir) / "cache")
-
-    import mlx_whisper as _mw
-
-    print(f"engine: mlx-whisper", file=sys.stderr)
-    print(f"model: {model_name}", file=sys.stderr)
-    print(f"device: Apple Silicon (MLX)", file=sys.stderr)
-    print(f"    transcribing: {audio_path}", file=sys.stderr)
-
-    t0 = time.time()
-
-    if vad:
-        raw_segments = _transcribe_vad_chunks(audio_path, model_name, language)
-    else:
-        result = _mw.transcribe(
-            audio_path,
-            path_or_hf_repo=model_name,
-            language=language,
-            word_timestamps=True,
-            initial_prompt=INITIAL_PROMPT_ZH if language and language.startswith("zh") else None,
-            logprob_threshold=-1.0,
-            no_speech_threshold=0.6,
-        )
-        raw_segments = result.get("segments", [])
-
-    elapsed = time.time() - t0
-    print(f"transcription took {elapsed:.1f}s", file=sys.stderr)
-
-    if not raw_segments:
-        print("error: no segments in mlx-whisper output", file=sys.stderr)
-        sys.exit(1)
-
-    return _postprocess(raw_segments, max_line_length, max_line_ms, cleanup_audit)
-
-
-def transcribe_faster(audio_path: str, model_name: str, language: str | None,
-                      max_line_length: int, pause_threshold: float,
-                      max_line_ms: int, vad: bool = False,
-                      cleanup_audit: list[dict] | None = None) -> list[dict]:
-    """Transcribe via faster-whisper (CTranslate2). Mirrors transcribe_mlx interface."""
-    models_dir = get_model_path()
-    os.environ["HF_HOME"] = models_dir
-
-    from faster_whisper import WhisperModel
-
-    print(f"engine: faster-whisper", file=sys.stderr)
-    print(f"model: {model_name}", file=sys.stderr)
-    print(f"device: auto (CTranslate2)", file=sys.stderr)
-    print(f"    transcribing: {audio_path}", file=sys.stderr)
-
-    t0 = time.time()
-
-    model = WhisperModel(model_name, download_root=models_dir, device="auto")
-
-    # faster-whisper API compatibility: initial_prompt may not exist in older versions
-    transcribe_kwargs: dict = dict(
-        language=language,
-        word_timestamps=True,
-        vad_filter=vad,
-        log_prob_threshold=-1.0,
-        no_speech_threshold=0.6,
-    )
-    # Probe for initial_prompt support
-    try:
-        import inspect
-        sig = inspect.signature(model.transcribe)
-        if "initial_prompt" in sig.parameters:
-            transcribe_kwargs["initial_prompt"] = INITIAL_PROMPT_ZH if language and language.startswith("zh") else None
-    except Exception:
         pass
 
-    segments_iter, info = model.transcribe(audio_path, **transcribe_kwargs)
-    # faster-whisper returns generator of Segment objects
-    raw_list = list(segments_iter)
-    raw_segments = _normalize_segments(raw_list)
 
-    elapsed = time.time() - t0
-    print(f"transcription took {elapsed:.1f}s (language: {info.language} "
-          f"p={info.language_probability:.2f})", file=sys.stderr)
-
-    if not raw_segments:
-        print("error: no segments in faster-whisper output", file=sys.stderr)
-        sys.exit(1)
-
-    return _postprocess(raw_segments, max_line_length, max_line_ms, cleanup_audit)
+def default_cache_dir() -> Path:
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "video-transcribe" / "cache"
+        return Path(tempfile.gettempdir()) / "video-transcribe"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "video-transcribe"
+    return Path("/tmp/video-transcribe")
 
 
-# ── SRT writer ─────────────────────────────────────────────────────
-
-def write_srt(segments: list[dict], output_path: str):
-    with open(output_path, "w", encoding="utf-8") as f:
-        for i, seg in enumerate(segments, 1):
-            f.write(f"{i}\n")
-            f.write(f"{format_timestamp(seg['start'])} --> {format_timestamp(seg['end'])}\n")
-            f.write(f"{seg['text']}\n\n")
-
-
-def export_refined_json(segments: list[dict], output_path: str):
-    """Export refined segments (with word timestamps) for LLM re-segmentation.
-
-    Only segments that carry a non-empty 'words' list are emitted, since
-    word-level timestamps are required for precise re-splitting.
-    """
-    import json
-    payload = [
-        {
-            "start": round(seg["start"], 3),
-            "end": round(seg["end"], 3),
-            "text": seg["text"],
-            "words": [
-                {"word": w.get("word", ""), "start": w.get("start"),
-                 "end": w.get("end")}
-                for w in seg.get("words", [])
-                if w.get("word") and w.get("start") is not None
-                and w.get("end") is not None
-            ],
-            **{k: seg[k] for k in ("no_speech_prob", "avg_logprob",
-                                   "compression_ratio", "temperature", "tokens",
-                                    "source_quality", "cleanup_flags", "timing_review") if k in seg},
-        }
-        for seg in segments
-    ]
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=1)
-    print(f"exported refined segments (with words) -> {output_path}",
-          file=sys.stderr)
+def atomic_write_bytes(path: Path, data: bytes, *, private: bool = False) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if private:
+        _set_private_mode(p.parent, is_dir=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    try:
+        with open(ap.fs_path(tmp), "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if private:
+            _set_private_mode(tmp, is_dir=False)
+        os.replace(ap.fs_path(tmp), ap.fs_path(p))
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
 
 
-def export_cleanup_audit(audit: list[dict], output_path: str) -> None:
-    import json
-    audit_path = output_path + ".cleanup.json"
-    with open(audit_path, "w", encoding="utf-8") as f:
-        json.dump(audit, f, ensure_ascii=False, indent=1)
-    print(f"cleanup audit -> {audit_path}", file=sys.stderr)
+def atomic_write_json(path: Path, obj: object, *, private: bool = True) -> None:
+    raw = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(path, raw, private=private)
 
 
-# ── Platform detection ─────────────────────────────────────────────
-
-def detect_platform() -> dict:
-    return {"is_macos": sys.platform == "darwin",
-            "is_arm": platform.machine() == "arm64"}
+def load_manifest(job_dir: Path) -> dict:
+    p = Path(job_dir) / "manifest.json"
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
-# Groq STT prompt (optional). Guiding spelling can help Whisper transcribe
-# specialised terms, BUT testing showed a Chinese instruction prompt gets
-# re-read aloud as hallucinated speech during silent windows (e.g. "请准确转写
-# 专业术语．保持简体中文。" appearing 23x in one video). Default is NO prompt;
-# pass --prompt only when you've verified it helps for your content.
-DEFAULT_GROQ_PROMPT = None
+def save_manifest(job_dir: Path, manifest: dict) -> None:
+    atomic_write_json(Path(job_dir) / "manifest.json", manifest, private=True)
 
 
-# ── Main ───────────────────────────────────────────────────────────
+def compute_job_key(input_path: Path, params: dict) -> str:
+    """Deterministic cache key using size + head/mid/tail 64 KB sha256 (full if <192 KB), no mtime."""
+    p = Path(input_path)
+    st = os.stat(ap.fs_path(p))
+    size = st.st_size
+    h = hashlib.sha256()
+    h.update(f"size:{size}\n".encode("utf-8"))
 
-def main():
-    _load_groq_api_key()
-    parser = argparse.ArgumentParser(
-        description="Transcribe audio to SRT using Whisper"
-    )
-    parser.add_argument("audio", help="audio file path (WAV 16kHz mono)")
-    parser.add_argument("--output", "-o", help="output SRT path")
-    parser.add_argument("--language", "-l", help="language code (e.g. zh, en)")
-    parser.add_argument("--max-line-length", type=int, default=None,
-                        help="characters per subtitle line (default: 60 en / 15 other)")
-    parser.add_argument("--max-line-ms", type=int, default=None,
-                        help="duration per subtitle block in ms (default: 6000 en / 3000 other)")
-    parser.add_argument("--pause-ms", type=int, default=None,
-                        help="pause threshold for sentence split in ms (default: 300 zh / 500 en)")
-    parser.add_argument("--full-segment", action="store_true", default=False,
-                        help="Groq: run the scoring splitter on EVERY segment "
-                             "(not just abnormal ones); default off — verify before enabling")
-    parser.add_argument("--prompt", default=None, metavar="TEXT",
-                        help="Groq STT prompt (<=224 tokens) guiding spelling/context. "
-                             "Default: none — a Chinese instruction prompt is re-read "
-                             "as hallucinated speech in silent windows; only pass one "
-                             "if you've verified it helps your content.")
-    parser.add_argument("--engine", choices=["auto", "mlx", "faster-whisper", "groq"],
-                        default="auto", help="force a specific engine")
-    parser.add_argument("--vad", action="store_true", default=None,
-                        help="enable VAD pre-splitting (Silero VAD for mlx, vad_filter for faster)")
-    parser.add_argument("--no-vad", action="store_true", default=None,
-                        help="disable VAD pre-splitting")
-    parser.add_argument("--export-refined", default=None, metavar="PATH",
-                        help="export refined segments (with word timestamps) as JSON. "
-                             "Default: <output>.words.json is always written, this flag "
-                             "overrides the path.")
+    with open(ap.fs_path(p), "rb") as fh:
+        if size < FULL_HASH_THRESHOLD:
+            while True:
+                blk = fh.read(SAMPLE_CHUNK_BYTES)
+                if not blk:
+                    break
+                h.update(blk)
+        else:
+            h.update(fh.read(SAMPLE_CHUNK_BYTES))
+            mid_off = max(0, (size // 2) - (SAMPLE_CHUNK_BYTES // 2))
+            fh.seek(mid_off)
+            h.update(fh.read(SAMPLE_CHUNK_BYTES))
+            fh.seek(max(0, size - SAMPLE_CHUNK_BYTES))
+            h.update(fh.read(SAMPLE_CHUNK_BYTES))
 
-    args = parser.parse_args()
-    max_line_length_auto = args.max_line_length is None
-    max_line_ms_auto = args.max_line_ms is None
-    if args.max_line_length is None:
-        args.max_line_length = 60 if args.language == "en" else 15
-    if args.max_line_ms is None:
-        args.max_line_ms = 6000 if args.language == "en" else 3000
+    # Hash only parameters affecting preprocessing or uploaded Groq request.
+    key_params = {
+        "pipeline_ver": PIPELINE_VERSION,
+        "sample_rate": ap.SAMPLE_RATE,
+        "silence_abs_floor": float(params.get("silence_abs_floor", ap.DEFAULT_ABS_FLOOR)),
+        "head_s": ap.DEFAULT_HEAD_S,
+        "tail_s": ap.DEFAULT_TAIL_S,
+        "pad_s": ap.DEFAULT_PAD_S,
+        "max_chunk_s": ap.DEFAULT_MAX_CHUNK_S,
+        "max_bytes": ap.DEFAULT_MAX_BYTES,
+        "model": str(params.get("model", gc.DEFAULT_MODEL)),
+        "language": str(params.get("language", "auto")).lower(),
+        "prompt_hash": hashlib.sha256(str(params.get("prompt") or "").encode("utf-8")).hexdigest()[:16],
+    }
+    h.update(json.dumps(key_params, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()[:24]
 
-    # ── Resolve boolean flags with auto-detection ──────────────
-    audio_path = Path(args.audio)
-    if not audio_path.exists():
-        print(f"error: file not found {audio_path}", file=sys.stderr)
-        sys.exit(1)
 
-    audio_dur = get_audio_duration(str(audio_path))
-    is_long_audio = audio_dur > 600  # > 10 min
-
-    vad_enabled = args.vad if args.vad is not None else (
-        False if args.no_vad else is_long_audio
-    )
-
-    output_path = args.output or str(audio_path.with_suffix(".srt"))
-    cleanup_audit: list[dict] = []
-
-    lang = args.language
-    pause_threshold = (args.pause_ms / 1000.0) if args.pause_ms is not None else get_pause_threshold(lang)
-
-    plat = detect_platform()
-
-    engine = args.engine
-
-    if engine == "groq":
-        api_key = os.environ.get("GROQ_API_KEY")
-        if not api_key:
-            print("error: GROQ_API_KEY is required when --engine groq", file=sys.stderr)
-            sys.exit(1)
-
-        # Local Silero VAD speech map, built BEFORE the API call: long audio
-        # (>30 min) is transcribed in VAD chunks (one call per chunk, cut at
-        # silence gaps) per Groq's long-audio guidance, and the map also feeds
-        # hallucination cleanup and silence-aware splitting afterwards.
-        regions = None
-        vad_map = None
-        try:
-            from vad_map import SpeechRegions, build_vad_map
-            vad_map = build_vad_map(str(audio_path))
-            if vad_map:
-                regions = SpeechRegions.from_map(vad_map)
-                with open(str(output_path) + ".vad.json", "w", encoding="utf-8") as f:
-                    json.dump(vad_map, f, ensure_ascii=False, indent=1)
-                print(f"vad_map: {vad_map['duration']:.0f}s total, "
-                      f"{vad_map['speech_ratio']*100:.1f}% speech, "
-                      f"{vad_map['gap_count']} gaps >= 0.8s -> {output_path}.vad.json",
-                      file=sys.stderr)
-        except Exception as e:
-            print(f"warning: local VAD map unavailable ({e}); "
-                  "single-call upload and word-gap heuristics only", file=sys.stderr)
-
-        from groq_transcribe import transcribe_groq
-        result = transcribe_groq(
-            str(audio_path),
-            api_key=api_key,
-            language=lang,
-            prompt=args.prompt if args.prompt is not None else DEFAULT_GROQ_PROMPT,
-            vad_map=vad_map,
-            duration=audio_dur,
+def _get_tool_version(tool: str) -> str:
+    try:
+        res = subprocess.run(
+            [tool, "-version"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
         )
-        segments = result.get("segments", [])
-        top_words = result.get("words", [])
-        detected_language = result.get("language")
-        # Persist the raw response so post-processing changes can be re-run
-        # (python scripts + this file) without another paid API call.
+        first = (res.stdout or "").splitlines()
+        return first[0].strip() if first else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def preflight(input_path: Path | None, cache_dir: Path, estimated_dur_s: float = 0.0) -> dict:
+    """Verify Python >= 3.10, ffmpeg/ffprobe availability, writable cache dir, and disk headroom."""
+    if sys.version_info < (3, 10):
+        raise RuntimeError(f"PY_TOO_OLD:Python 3.10+ required, found {sys.version.split()[0]}")
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    if not ffmpeg_path or not ffprobe_path:
+        missing = [name for name, p in (("ffmpeg", ffmpeg_path), ("ffprobe", ffprobe_path)) if not p]
+        raise RuntimeError(f"MISSING_FFMPEG:Missing required system tool(s): {', '.join(missing)}")
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _set_private_mode(cache_dir, is_dir=True)
+    probe_file = cache_dir / ".write_probe.tmp"
+    try:
+        probe_file.write_bytes(b"ok")
+        probe_file.unlink()
+    except OSError as exc:
+        raise RuntimeError(f"CACHE_NOT_WRITABLE:Cache dir not writable ({cache_dir}): {exc}") from exc
+
+    if estimated_dur_s > 0.0:
+        est_wav_bytes = estimated_dur_s * ap.BYTES_PER_SECOND
+        need_bytes = int(est_wav_bytes * 2.2)
         try:
-            with open(str(output_path) + ".raw.json", "w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False)
-        except OSError as e:
-            print(f"warning: raw response dump failed ({e})", file=sys.stderr)
-        if not lang and detected_language:
-            lang = detected_language
-            print(f"groq: detected language {lang}", file=sys.stderr)
-            if args.pause_ms is None:
-                pause_threshold = get_pause_threshold(lang)
-            if lang.startswith("en"):
-                if max_line_length_auto:
-                    args.max_line_length = 60
-                if max_line_ms_auto:
-                    args.max_line_ms = 6000
-        print(f"groq: {len(segments)} raw segments, {len(top_words)} word timestamps",
-              file=sys.stderr)
-        if not segments:
-            print("error: no segments in Groq response", file=sys.stderr)
-            sys.exit(1)
-
-        if lang and lang.startswith("en"):
-            from english_segments import merge_english_fragments, refine_english_segments
-            from cleanup_segments import cleanup as cleanup_segs
-            segments = refine_english_segments(
-                segments, top_words, args.max_line_length, args.max_line_ms,
-                pause_threshold=args.pause_ms / 1000 if args.pause_ms is not None else 0.8)
-            segments = merge_english_fragments(segments, args.max_line_length)
-            segments = cleanup_segs(segments, audit=cleanup_audit, english=True,
-                                    regions=regions)
-            # Groq word timestamps swallow the silence around a phrase (a cue
-            # can sit on screen for 20s while nobody talks). Trim every cue
-            # back to the speech the audio actually carries.
-            try:
-                from audio_align import align_segments
-                segments, align_report = align_segments(segments, str(audio_path))
-                if align_report:
-                    print(f"audio_align: trimmed {len(align_report)} cues to speech",
-                          file=sys.stderr)
-                    with open(str(output_path) + ".align.json", "w", encoding="utf-8") as f:
-                        json.dump(align_report, f, ensure_ascii=False, indent=2)
-            except Exception as e:
-                print(f"warning: audio_align failed ({e}); keeping raw timestamps",
-                      file=sys.stderr)
-            export_refined_json(segments, args.export_refined or (str(output_path) + ".words.json"))
-            export_cleanup_audit(cleanup_audit, output_path)
-            write_srt(segments, output_path)
-            print(f"done! {len(segments)} English captions -> {output_path}", file=sys.stderr)
-            return output_path
-
-        from refine_segments import _clean_segments, _merge_fragments
-        segments = _clean_segments(segments)
-        if len(segments) > 1:
-            segments = _merge_fragments(segments, args.max_line_length * 2)
-
-        try:
-            from groq_word_adapter import refine_groq_segments
-            before = len(segments)
-            # Groq default 150ms; user --pause-ms takes precedence
-            groq_pause = (args.pause_ms / 1000.0) if args.pause_ms is not None else 0.15
-            segments = refine_groq_segments(
-                segments, top_words,
-                max_chars=args.max_line_length,
-                max_line_ms=args.max_line_ms,
-                pause_threshold=groq_pause,
-                full_segment=args.full_segment,
-                audio_path=str(audio_path),
-                regions=regions,
-            )
-            if len(segments) != before:
-                print(f"groq_word_adapter: {before} → {len(segments)} segments "
-                      f"(jieba+scoring split for abnormal segments)",
-                      file=sys.stderr)
-        except ImportError as e:
-            print(f"warning: groq_word_adapter unavailable ({e}); "
-                  "retaining Groq segment boundaries", file=sys.stderr)
-        except Exception:
-            print("groq_word_adapter error, skipping", file=sys.stderr)
-
-        # Scoring splits inside refine can break English words across segments
-        # (e.g. "de|saturation"); fragments are contiguous (gap~0) so re-run merge.
-        if len(segments) > 1:
-            try:
-                segments = _merge_fragments(segments, args.max_line_length * 2)
-            except Exception:
-                print("post-refine _merge_fragments error, skipping", file=sys.stderr)
-        try:
-            from cleanup_segments import cleanup as cleanup_segs
-            before_c = len(segments)
-            segments = cleanup_segs(segments, audit=cleanup_audit, regions=regions)
-            if len(segments) != before_c:
-                print(f"cleanup_segments: {before_c} → {len(segments)} segments (removed empty/duplicate)",
-                      file=sys.stderr)
-        except ImportError:
+            free_bytes = shutil.disk_usage(cache_dir).free
+            if free_bytes < need_bytes:
+                raise RuntimeError(
+                    f"DISK_LOW:Insufficient disk space in {cache_dir}: "
+                    f"free={free_bytes // (1024 * 1024)} MB, need~={need_bytes // (1024 * 1024)} MB"
+                )
+        except OSError:
             pass
-        except Exception:
-            print("cleanup_segments error, skipping", file=sys.stderr)
-        # Re-attach Groq word timestamps to the final segments: split pieces
-        # drop their "words" key, so the exported JSON would carry almost no
-        # timestamps and L3 semantic review could not align anything.
-        if top_words:
-            try:
-                from groq_word_adapter import _assign_words_to_segments
-                for seg, ws in zip(segments,
-                                   _assign_words_to_segments(top_words, segments)):
-                    if ws:
-                        seg["words"] = ws
-            except Exception as e:
-                print(f"warning: word re-attach failed ({e})", file=sys.stderr)
-        # Always export word-timestamps JSON so L3 re-segmentation needs no
-        # re-transcription. --export-refined overrides the default path.
-        export_refined_json(
-            segments,
-            args.export_refined or (str(output_path) + ".words.json"),
+
+    return {
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "ffmpeg": _get_tool_version("ffmpeg"),
+        "ffprobe": _get_tool_version("ffprobe"),
+        "input": str(input_path) if input_path else None,
+        "cache_dir": str(cache_dir),
+    }
+
+
+def prune_cache_lru(cache_dir: Path, keep: int = CACHE_LRU_KEEP, protect_dir: Path | None = None) -> int:
+    """Keep the most recently updated `keep` job directories under cache_dir."""
+    if not cache_dir.is_dir():
+        return 0
+    protect = protect_dir.resolve() if protect_dir else None
+    jobs: list[tuple[float, Path]] = []
+    for child in cache_dir.iterdir():
+        if not child.is_dir():
+            continue
+        mf = child / "manifest.json"
+        if not mf.is_file():
+            continue
+        try:
+            mtime = mf.stat().st_mtime
+        except OSError:
+            continue
+        jobs.append((mtime, child))
+    jobs.sort(key=lambda x: x[0], reverse=True)
+    removed = 0
+    for _, job_p in jobs[keep:]:
+        if protect and job_p.resolve() == protect:
+            continue
+        try:
+            shutil.rmtree(ap.fs_path(job_p), ignore_errors=False)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _load_t2s_assets() -> tuple[dict[str, str], set[str]]:
+    if not T2S_MAP_PATH.is_file():
+        return {}, set(sf.KNOWN_HALLUCINATIONS)
+    data = json.loads(T2S_MAP_PATH.read_text(encoding="utf-8"))
+    t2s_map = dict(data.get("map") or {})
+    blacklist = set(data.get("blacklist") or sf.KNOWN_HALLUCINATIONS)
+    return t2s_map, blacklist
+
+
+def _make_summary(
+    *,
+    status: str,
+    exit_code: int,
+    error_code: str | None = None,
+    input_path: str | None = None,
+    srt_path: str | None = None,
+    words_json_path: str | None = None,
+    job_dir: str | None = None,
+    language: str | None = None,
+    duration_orig_s: float = 0.0,
+    duration_uploaded_s: float = 0.0,
+    silence_trimmed_ratio: float = 0.0,
+    chunks_total: int = 0,
+    chunks_cached: int = 0,
+    raw_segments: int = 0,
+    dropped_segments: int = 0,
+    cues_out: int = 0,
+    warnings: list[str] | None = None,
+) -> dict:
+    def _abs_or_none(p: str | None) -> str | None:
+        if not p:
+            return None
+        return str(Path(p).resolve())
+
+    return {
+        "status": status,
+        "exit_code": exit_code,
+        "error_code": error_code,
+        "input": _abs_or_none(input_path),
+        "srt_path": _abs_or_none(srt_path),
+        "words_json_path": _abs_or_none(words_json_path),
+        "job_dir": _abs_or_none(job_dir),
+        "language": language,
+        "duration_orig_s": round(float(duration_orig_s), 3),
+        "duration_uploaded_s": round(float(duration_uploaded_s), 3),
+        "silence_trimmed_ratio": round(float(silence_trimmed_ratio), 4),
+        "chunks_total": int(chunks_total),
+        "chunks_cached": int(chunks_cached),
+        "raw_segments": int(raw_segments),
+        "dropped_segments": int(dropped_segments),
+        "cues_out": int(cues_out),
+        "warnings": list(warnings or []),
+    }
+
+
+def _emit_summary(summary: dict, use_json: bool) -> None:
+    if use_json:
+        print(json.dumps(summary, ensure_ascii=False))
+        return
+    if summary.get("status") == "ok":
+        print(f"srt_path: {summary.get('srt_path')}")
+        print(f"words_json_path: {summary.get('words_json_path')}")
+        if summary.get("job_dir"):
+            print(f"job_dir: {summary.get('job_dir')}")
+        print(
+            "summary: "
+            f"language={summary.get('language')} "
+            f"duration_orig_s={summary.get('duration_orig_s')} "
+            f"duration_uploaded_s={summary.get('duration_uploaded_s')} "
+            f"silence_trimmed_ratio={summary.get('silence_trimmed_ratio')} "
+            f"chunks={summary.get('chunks_total')} "
+            f"cached={summary.get('chunks_cached')} "
+            f"cues={summary.get('cues_out')} "
+            f"dropped={summary.get('dropped_segments')}/{summary.get('raw_segments')}"
         )
-        export_cleanup_audit(cleanup_audit, output_path)
-        write_srt(segments, output_path)
-        print(f"done! {len(segments)} segments -> {output_path}", file=sys.stderr)
-        return output_path
+        warnings = summary.get("warnings") or []
+        if warnings:
+            print(f"warnings: {' | '.join(str(w) for w in warnings)}")
 
-    if engine == "auto":
-        if plat["is_macos"] and plat["is_arm"]:
-            engine = "mlx"
-        else:
-            engine = "faster-whisper"
 
-    if engine == "mlx":
-        model_name = "mlx-community/whisper-large-v2-mlx"
+def _is_url(raw: str) -> bool:
+    low = raw.strip().lower()
+    return any(low.startswith(pref) for pref in URL_PREFIXES)
+
+
+def _prompt_user_choice(message: str) -> str:
+    _log_err(message)
+    try:
+        return input().strip()
+    except EOFError:
+        return ""
+
+
+def _run_postprocess(
+    *,
+    chunk_resps: list[dict],
+    chunk_specs: list[ap.ChunkSpec],
+    edl: ap.EDLManifest,
+    base_start_time: float,
+    rms: list[float],
+    hop_s: float,
+    thr: float,
+    language: str | None,
+    explicit_prompt: str | None,
+    max_line_vw: int,
+    no_hallucination_filter: bool,
+    srt_path: Path,
+    words_json_path: Path,
+    debug_dir: Path | None,
+    manifest: dict,
+    warnings: list[str],
+) -> tuple[int, int, int]:
+    t2s_map, blacklist = _load_t2s_assets()
+    audit: list[dict] = []
+    all_segs: list[dict] = []
+    all_words: list[dict] = []
+
+    for resp, spec in zip(chunk_resps, chunk_specs):
+        segs, words = sf.map_chunk_to_original(resp, spec, edl, base_start_time, audit=audit)
+        all_segs.extend(segs)
+        all_words.extend(words)
+
+    raw_non_empty = sum(1 for s in all_segs if str(s.get("text", "")).strip())
+    if no_hallucination_filter:
+        kept_segs = all_segs
     else:
-        model_name = "large-v2"
+        kept_segs, f_audit = sf.filter_hallucinations(
+            all_segs,
+            rms,
+            hop_s,
+            thr,
+            language=language,
+            explicit_prompt=explicit_prompt,
+            blacklist=blacklist,
+        )
+        audit.extend(f_audit)
 
-    if engine == "mlx" and not (plat["is_macos"] and plat["is_arm"]):
-        print("warning: mlx engine requires macOS arm64, falling back to faster-whisper",
-              file=sys.stderr)
-        engine = "faster-whisper"
-        model_name = "large-v2"
+    dropped = max(0, raw_non_empty - len(kept_segs))
+    if raw_non_empty > 0 and (dropped / raw_non_empty) > DROP_WARN_RATIO:
+        warnings.append(
+            f"HIGH_DROP_RATIO: Dropped {dropped}/{raw_non_empty} segments "
+            f"({dropped * 100.0 / raw_non_empty:.1f}% > 15%). Try --no-hallucination-filter or --replay-raw."
+        )
 
-    print(f"audio duration: {audio_dur:.0f}s", file=sys.stderr)
-    print(f"vad: {'on' if vad_enabled else 'off'}", file=sys.stderr)
+    if language == "zh" and t2s_map:
+        sf.apply_t2s(kept_segs, all_words, t2s_map)
 
-    seg_func = transcribe_mlx if engine == "mlx" else transcribe_faster
-    segments = seg_func(
-        str(audio_path), model_name, lang,
-        args.max_line_length, pause_threshold, args.max_line_ms,
-        vad=vad_enabled, cleanup_audit=cleanup_audit,
+    cues = sf.assign_words_to_segments(kept_segs, all_words)
+    for cue in cues:
+        if cue.get("words"):
+            clamped = ap.clamp_stretched_words(cue["words"], edl, rms, hop_s, thr, audit=audit)
+            cue["words"] = clamped
+            cue["start"] = clamped[0]["start"]
+            cue["end"] = clamped[-1]["end"]
+    cues = sf.segment_single_line(
+        cues,
+        edl.hard_break_orig_s,
+        rms,
+        hop_s,
+        thr,
+        max_line_vw=max_line_vw,
+        audit=audit,
     )
 
-    # Always export word-timestamps JSON so L3 re-segmentation needs no
-    # re-transcription. --export-refined overrides the default path.
-    export_refined_json(
-        segments,
-        args.export_refined or (str(output_path) + ".words.json"),
+    if any(a.get("reason_code") == "overlong_atom_kept" for a in audit):
+        warnings.append("OVERLONG_ATOM_KEPT: One or more unbreakable tokens exceeded max_line_vw.")
+    if any(a.get("reason_code") == "ratio_time_fallback" for a in audit):
+        warnings.append("RATIO_TIME_FALLBACK: Some overlong multi-char words were split proportionally.")
+
+    sf.write_srt(cues, srt_path)
+    sf.write_words_json(cues, words_json_path)
+
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(debug_dir / "manifest.json", manifest, private=True)
+        atomic_write_json(debug_dir / "cleanup_report.json", audit, private=True)
+
+    return raw_non_empty, dropped, len(cues)
+
+
+def _cleanup_wav_files(job_dir: Path, keep_cache: bool) -> None:
+    if keep_cache:
+        return
+    base_wav = job_dir / "base.wav"
+    if base_wav.exists():
+        try:
+            base_wav.unlink()
+        except OSError:
+            pass
+    chunks_dir = job_dir / "chunks"
+    if chunks_dir.is_dir():
+        for wav in chunks_dir.glob("*.wav"):
+            try:
+                wav.unlink()
+            except OSError:
+                pass
+        try:
+            if not any(chunks_dir.iterdir()):
+                chunks_dir.rmdir()
+        except OSError:
+            pass
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="transcribe.py",
+        description="Transcribe local audio/video via Groq whisper-large-v3 to strict single-line SRT + words.json.",
     )
-    export_cleanup_audit(cleanup_audit, output_path)
-    write_srt(segments, output_path)
-    print(f"done! {len(segments)} segments -> {output_path}", file=sys.stderr)
-    return output_path
+    p.add_argument("input", nargs="?", help="Local audio/video file path (omit when using --replay-raw).")
+    p.add_argument("--output-dir", type=Path, default=None, help="Output directory (defaults to input directory).")
+    p.add_argument("--language", default="auto", help="ISO-639-1 language code or 'auto' (default: auto).")
+    p.add_argument("--max-line-vw", type=int, default=sf.DEFAULT_MAX_LINE_VW, help="Max visual width per single-line cue (default: 50).")
+    p.add_argument("--prompt", default=None, help="Optional domain terminology prompt (< 224 tokens).")
+    p.add_argument("--overwrite", action="store_true", help="Allow overwriting existing .srt / .words.json.")
+    p.add_argument("--allow-over-quota", action="store_true", help="Proceed when voiced duration exceeds 7,200 s.")
+    p.add_argument("--silence-abs-floor", type=float, default=ap.DEFAULT_ABS_FLOOR, help="RMS absolute noise floor (default: 500.0).")
+    p.add_argument("--no-hallucination-filter", action="store_true", help="Disable hallucination filtering.")
+    p.add_argument("--cache-dir", type=Path, default=None, help="Writable cache directory.")
+    p.add_argument("--keep-cache", action="store_true", help="Retain intermediate .wav files after success.")
+    p.add_argument("--debug-dir", type=Path, default=None, help="Write manifest.json and cleanup_report.json here.")
+    p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Reuse cached raw chunks (default: enabled).")
+    p.add_argument("--replay-raw", type=Path, default=None, help="Replay post-processing from existing <job_dir> without API calls.")
+    p.add_argument("--json-summary", action="store_true", help="Print machine-readable JSON summary to stdout.")
+    return p
+
+
+def _handle_replay(args: argparse.Namespace) -> int:
+    job_dir = args.replay_raw
+    warnings: list[str] = []
+    if not job_dir.is_dir() or not (job_dir / "manifest.json").is_file():
+        summary = _make_summary(status="error", exit_code=1, error_code="REPLAY_JOB_NOT_FOUND", job_dir=str(job_dir))
+        _log_err(f"Replay job directory invalid: {job_dir}")
+        _emit_summary(summary, args.json_summary)
+        return 1
+
+    try:
+        manifest = load_manifest(job_dir)
+    except (OSError, json.JSONDecodeError) as exc:
+        summary = _make_summary(status="error", exit_code=1, error_code="MANIFEST_INVALID", job_dir=str(job_dir))
+        _log_err(f"Failed to load manifest.json: {exc}")
+        _emit_summary(summary, args.json_summary)
+        return 1
+
+    media = manifest.get("media") or {}
+    orig_input = str(media.get("input_path") or "")
+    stem = str(media.get("input_stem") or (Path(orig_input).stem if orig_input else "replay"))
+    out_dir = args.output_dir or (Path(orig_input).parent if orig_input else job_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    srt_path = out_dir / f"{stem}.srt"
+    words_path = out_dir / f"{stem}.words.json"
+
+    if (srt_path.exists() or words_path.exists()) and not args.overwrite:
+        _log_err(f"Output already exists (use --overwrite): {srt_path} / {words_path}")
+        summary = _make_summary(
+            status="error",
+            exit_code=6,
+            error_code="OUTPUT_EXISTS",
+            input_path=orig_input or None,
+            srt_path=str(srt_path),
+            words_json_path=str(words_path),
+            job_dir=str(job_dir),
+        )
+        _emit_summary(summary, args.json_summary)
+        return 6
+
+    edl = ap.EDLManifest.from_dict(manifest["edl"])
+    rms_block = manifest.get("rms_profile") or {}
+    rms = list(rms_block.get("rms") or [])
+    hop_s = float(rms_block.get("hop_s", 0.02))
+    thr = float(rms_block.get("thr", ap.DEFAULT_ABS_FLOOR))
+    base_start = float(media.get("base_start_time", 0.0))
+    locked_lang = manifest.get("locked_language") or (None if args.language == "auto" else args.language)
+    explicit_prompt = args.prompt if args.prompt is not None else (manifest.get("params") or {}).get("prompt")
+
+    chunk_specs = [ap.ChunkSpec.from_dict(c) for c in manifest.get("chunks") or []]
+    chunk_resps: list[dict] = []
+    raw_dir = job_dir / "raw_chunks"
+    for spec in chunk_specs:
+        raw_p = raw_dir / f"chunk_{spec.index:04d}.json"
+        if not raw_p.is_file():
+            _log_err(f"Missing cached raw chunk for replay: {raw_p}")
+            summary = _make_summary(status="error", exit_code=1, error_code="REPLAY_CHUNK_MISSING", job_dir=str(job_dir))
+            _emit_summary(summary, args.json_summary)
+            return 1
+        chunk_resps.append(json.loads(raw_p.read_text(encoding="utf-8")))
+
+    raw_n, dropped, cues_out = _run_postprocess(
+        chunk_resps=chunk_resps,
+        chunk_specs=chunk_specs,
+        edl=edl,
+        base_start_time=base_start,
+        rms=rms,
+        hop_s=hop_s,
+        thr=thr,
+        language=locked_lang,
+        explicit_prompt=explicit_prompt,
+        max_line_vw=args.max_line_vw,
+        no_hallucination_filter=args.no_hallucination_filter,
+        srt_path=srt_path,
+        words_json_path=words_path,
+        debug_dir=args.debug_dir,
+        manifest=manifest,
+        warnings=warnings,
+    )
+    for w in warnings:
+        _log_err(f"WARNING: {w}")
+    summary = _make_summary(
+        status="ok",
+        exit_code=0,
+        input_path=orig_input or None,
+        srt_path=str(srt_path),
+        words_json_path=str(words_path),
+        job_dir=str(job_dir),
+        language=locked_lang,
+        duration_orig_s=edl.duration_orig_s,
+        duration_uploaded_s=edl.duration_packed_s,
+        silence_trimmed_ratio=edl.silence_trimmed_ratio,
+        chunks_total=len(chunk_specs),
+        chunks_cached=len(chunk_specs),
+        raw_segments=raw_n,
+        dropped_segments=dropped,
+        cues_out=cues_out,
+        warnings=warnings,
+    )
+    _emit_summary(summary, args.json_summary)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.max_line_vw < 10:
+        _log_err("--max-line-vw must be >= 10")
+        _emit_summary(_make_summary(status="error", exit_code=2, error_code="INVALID_ARGS"), args.json_summary)
+        return 2
+
+    if args.replay_raw is not None:
+        return _handle_replay(args)
+
+    if not args.input:
+        _log_err("Missing input media path (or pass --replay-raw <job_dir>).")
+        _emit_summary(_make_summary(status="error", exit_code=2, error_code="MISSING_INPUT"), args.json_summary)
+        return 2
+
+    if _is_url(args.input):
+        _log_err("Out of scope: online URL downloading is not supported. Provide a local media file.")
+        _emit_summary(_make_summary(status="error", exit_code=2, error_code="OUT_OF_SCOPE_URL"), args.json_summary)
+        return 2
+
+    input_path = Path(args.input)
+    if input_path.suffix.lower() in OUT_OF_SCOPE_SUFFIXES:
+        _log_err(
+            f"Out of scope: '{input_path.suffix}' is not a media file. "
+            "For existing SRT polishing, use srt-enhancer."
+        )
+        _emit_summary(_make_summary(status="error", exit_code=2, error_code="OUT_OF_SCOPE_FILE"), args.json_summary)
+        return 2
+
+    if not input_path.is_file():
+        _log_err(f"Input file not found: {input_path}")
+        _emit_summary(_make_summary(status="error", exit_code=1, error_code="INPUT_NOT_FOUND", input_path=str(input_path)), args.json_summary)
+        return 1
+
+    out_dir = args.output_dir or input_path.parent
+    srt_path = out_dir / f"{input_path.stem}.srt"
+    words_path = out_dir / f"{input_path.stem}.words.json"
+
+    if (srt_path.exists() or words_path.exists()) and not args.overwrite:
+        _log_err(f"Output already exists (use --overwrite): {srt_path} / {words_path}")
+        _emit_summary(
+            _make_summary(
+                status="error",
+                exit_code=6,
+                error_code="OUTPUT_EXISTS",
+                input_path=str(input_path),
+                srt_path=str(srt_path),
+                words_json_path=str(words_path),
+            ),
+            args.json_summary,
+        )
+        return 6
+
+    cache_dir = args.cache_dir or default_cache_dir()
+    try:
+        env_info = preflight(input_path, cache_dir)
+    except RuntimeError as exc:
+        msg = str(exc)
+        code, _, detail = msg.partition(":")
+        ec = 3 if code in ("PY_TOO_OLD", "MISSING_FFMPEG") else 1
+        _log_err(detail or msg)
+        _emit_summary(_make_summary(status="error", exit_code=ec, error_code=code, input_path=str(input_path)), args.json_summary)
+        return ec
+
+    # Resolve credentials early so missing key fails fast before decoding large video.
+    try:
+        creds = gc.resolve_credentials()
+    except gc.GroqClientError as exc:
+        _log_err(exc.message)
+        _emit_summary(_make_summary(status="error", exit_code=4, error_code=exc.code, input_path=str(input_path)), args.json_summary)
+        return 4
+    api_key = creds[0]
+
+    # Probe media and re-check disk headroom with real duration.
+    try:
+        meta = ap.probe_media(input_path)
+        env_info = preflight(input_path, cache_dir, estimated_dur_s=meta.duration)
+    except ap.AudioPipelineError as exc:
+        ec = 3 if exc.code == "MISSING_FFMPEG" else 1
+        _log_err(exc.message, api_key)
+        _emit_summary(_make_summary(status="error", exit_code=ec, error_code=exc.code, input_path=str(input_path)), args.json_summary)
+        return ec
+    except RuntimeError as exc:
+        msg = str(exc)
+        code, _, detail = msg.partition(":")
+        _log_err(detail or msg, api_key)
+        _emit_summary(_make_summary(status="error", exit_code=1, error_code=code, input_path=str(input_path)), args.json_summary)
+        return 1
+
+    params = {
+        "model": gc.DEFAULT_MODEL,
+        "language": args.language,
+        "prompt": args.prompt,
+        "silence_abs_floor": args.silence_abs_floor,
+        "max_line_vw": args.max_line_vw,
+    }
+    job_key = compute_job_key(input_path, params)
+    job_dir = cache_dir / job_key
+    raw_dir = job_dir / "raw_chunks"
+    chunks_dir = job_dir / "chunks"
+    if not args.resume and job_dir.is_dir():
+        shutil.rmtree(ap.fs_path(job_dir), ignore_errors=True)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    _set_private_mode(job_dir, is_dir=True)
+    _set_private_mode(raw_dir, is_dir=True)
+
+    warnings: list[str] = []
+    manifest_path = job_dir / "manifest.json"
+    existing_manifest: dict | None = None
+    if args.resume and manifest_path.is_file():
+        try:
+            existing_manifest = load_manifest(job_dir)
+        except (OSError, json.JSONDecodeError):
+            existing_manifest = None
+
+    try:
+        base_wav = job_dir / "base.wav"
+        if existing_manifest and "edl" in existing_manifest and "rms_profile" in existing_manifest and all(
+            (raw_dir / f"chunk_{c['index']:04d}.json").is_file() for c in existing_manifest.get("chunks") or []
+        ):
+            # All chunks already cached; skip decode/RMS.
+            edl = ap.EDLManifest.from_dict(existing_manifest["edl"])
+            rms = list(existing_manifest["rms_profile"]["rms"])
+            hop_s = float(existing_manifest["rms_profile"]["hop_s"])
+            thr = float(existing_manifest["rms_profile"]["thr"])
+            chunk_specs = [ap.ChunkSpec.from_dict(c) for c in existing_manifest["chunks"]]
+            manifest = existing_manifest
+        else:
+            if not base_wav.is_file():
+                ap.decode_base_wav(input_path, base_wav)
+            rms, hop_s = ap.compute_rms_profile_streaming(base_wav)
+            regions, thr = ap.detect_speech_regions(
+                rms,
+                hop_s,
+                params={"abs_floor": args.silence_abs_floor},
+            )
+            edl = ap.build_edl(regions, meta.duration)
+
+            if not edl.entries:
+                warnings.append("ALL_SILENCE: No speech detected; wrote empty .srt and [] .words.json.")
+                _log_err(f"WARNING: {warnings[-1]}")
+                sf.write_srt([], srt_path)
+                sf.write_words_json([], words_path)
+                manifest = {
+                    "job_key": job_key,
+                    "schema_version": SCHEMA_VERSION,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "env": env_info,
+                    "media": {
+                        "input_path": str(input_path.resolve()),
+                        "input_stem": input_path.stem,
+                        "base_start_time": meta.start_time,
+                        "duration_orig_s": meta.duration,
+                        "sample_rate": ap.SAMPLE_RATE,
+                    },
+                    "params": params,
+                    "locked_language": None if args.language == "auto" else args.language,
+                    "edl": edl.to_dict(),
+                    "rms_profile": {"hop_s": hop_s, "thr": round(thr, 3), "rms": [round(x, 1) for x in rms]},
+                    "chunks": [],
+                }
+                save_manifest(job_dir, manifest)
+                _cleanup_wav_files(job_dir, args.keep_cache)
+                prune_cache_lru(cache_dir, keep=CACHE_LRU_KEEP, protect_dir=job_dir)
+                _emit_summary(
+                    _make_summary(
+                        status="ok",
+                        exit_code=0,
+                        input_path=str(input_path),
+                        srt_path=str(srt_path),
+                        words_json_path=str(words_path),
+                        job_dir=str(job_dir),
+                        duration_orig_s=meta.duration,
+                        duration_uploaded_s=0.0,
+                        silence_trimmed_ratio=1.0,
+                        warnings=warnings,
+                    ),
+                    args.json_summary,
+                )
+                return 0
+
+            if edl.silence_trimmed_ratio > TRIM_WARN_RATIO:
+                warnings.append(
+                    f"HIGH_SILENCE_TRIM: {edl.silence_trimmed_ratio * 100.0:.1f}% trimmed (> 85%). "
+                    "Verify soft speech was not clipped; lower --silence-abs-floor if needed."
+                )
+                _log_err(f"WARNING: {warnings[-1]}")
+
+            # Over-quota gate MUST occur after silence detection (matches Mermaid flow).
+            if edl.duration_packed_s > OVER_QUOTA_LIMIT_S and not args.allow_over_quota:
+                msg = (
+                    f"Voiced duration {edl.duration_packed_s:.1f} s exceeds 7,200 s hourly quota reference. "
+                    "Pass --allow-over-quota to continue."
+                )
+                if sys.stdin.isatty() and not args.json_summary:
+                    ans = _prompt_user_choice(msg + " Continue? [y/N]: ")
+                    if ans.lower() not in ("y", "yes"):
+                        _emit_summary(
+                            _make_summary(
+                                status="paused",
+                                exit_code=8,
+                                error_code="OVER_QUOTA_GATE",
+                                input_path=str(input_path),
+                                job_dir=str(job_dir),
+                                duration_orig_s=meta.duration,
+                                duration_uploaded_s=edl.duration_packed_s,
+                                silence_trimmed_ratio=edl.silence_trimmed_ratio,
+                                warnings=warnings,
+                            ),
+                            args.json_summary,
+                        )
+                        return 8
+                else:
+                    _log_err(msg)
+                    _emit_summary(
+                        _make_summary(
+                            status="paused",
+                            exit_code=8,
+                            error_code="OVER_QUOTA_GATE",
+                            input_path=str(input_path),
+                            job_dir=str(job_dir),
+                            duration_orig_s=meta.duration,
+                            duration_uploaded_s=edl.duration_packed_s,
+                            silence_trimmed_ratio=edl.silence_trimmed_ratio,
+                            warnings=warnings,
+                        ),
+                        args.json_summary,
+                    )
+                    return 8
+
+            chunk_specs = ap.slice_chunks(base_wav, edl, chunks_dir, rms=rms, hop_s=hop_s, thr=thr)
+            manifest = {
+                "job_key": job_key,
+                "schema_version": SCHEMA_VERSION,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "env": env_info,
+                "media": {
+                    "input_path": str(input_path.resolve()),
+                    "input_stem": input_path.stem,
+                    "base_start_time": meta.start_time,
+                    "duration_orig_s": meta.duration,
+                    "sample_rate": ap.SAMPLE_RATE,
+                },
+                "params": params,
+                "locked_language": None if args.language == "auto" else args.language,
+                "edl": edl.to_dict(),
+                "rms_profile": {"hop_s": hop_s, "thr": round(thr, 3), "rms": [round(x, 1) for x in rms]},
+                "chunks": [
+                    {**spec.to_dict(), "status": "pending", "x_groq_id": None, "language": None, "ratelimit_headers": {}}
+                    for spec in chunk_specs
+                ],
+            }
+            if existing_manifest and existing_manifest.get("locked_language"):
+                manifest["locked_language"] = existing_manifest["locked_language"]
+            save_manifest(job_dir, manifest)
+
+        locked_lang: str | None = manifest.get("locked_language")
+        if locked_lang and locked_lang.lower() == "auto":
+            locked_lang = None
+
+        chunk_resps: list[dict] = []
+        cached_count = 0
+
+        for idx, spec in enumerate(chunk_specs):
+            raw_chunk_path = raw_dir / f"chunk_{spec.index:04d}.json"
+            if args.resume and raw_chunk_path.is_file():
+                cached_json = json.loads(raw_chunk_path.read_text(encoding="utf-8"))
+                norm = gc.normalize_response(cached_json)
+                chunk_resps.append(cached_json)
+                cached_count += 1
+                if locked_lang is None and norm.text.strip() != "" and norm.language:
+                    locked_lang = norm.language
+                    manifest["locked_language"] = locked_lang
+                    save_manifest(job_dir, manifest)
+                continue
+
+            chunk_wav = Path(spec.path) if spec.path else (chunks_dir / spec.filename)
+            if not chunk_wav.is_file():
+                if not base_wav.is_file():
+                    ap.decode_base_wav(input_path, base_wav)
+                chunk_specs = ap.slice_chunks(base_wav, edl, chunks_dir, rms=rms, hop_s=hop_s, thr=thr)
+                chunk_wav = chunks_dir / spec.filename
+            active_spec = chunk_specs[idx] if idx < len(chunk_specs) else spec
+
+            req_lang = locked_lang if locked_lang else None
+            norm = gc.transcribe_chunk(chunk_wav, creds, language=req_lang, prompt=args.prompt)
+            atomic_write_json(raw_chunk_path, norm.raw, private=True)
+            chunk_resps.append(norm.raw)
+
+            manifest["chunks"][idx].update(
+                {
+                    "status": "done",
+                    "bytes_size": active_spec.bytes_size,
+                    "x_groq_id": norm.x_groq_id,
+                    "language": norm.language,
+                    "ratelimit_headers": norm.ratelimit_headers,
+                }
+            )
+            if locked_lang is None and norm.text.strip() != "":
+                if norm.language:
+                    locked_lang = norm.language
+                    manifest["locked_language"] = locked_lang
+                else:
+                    save_manifest(job_dir, manifest)
+                    msg = (
+                        f"Could not resolve language from chunk {spec.index} "
+                        f"(raw={norm.raw_language!r}). Re-run with explicit --language <code>."
+                    )
+                    if sys.stdin.isatty() and not args.json_summary:
+                        ans = _prompt_user_choice(msg + " Enter ISO-639-1 code (empty to abort): ")
+                        if ans:
+                            locked_lang = ans.lower()
+                            manifest["locked_language"] = locked_lang
+                        else:
+                            _emit_summary(
+                                _make_summary(
+                                    status="paused",
+                                    exit_code=8,
+                                    error_code="LANGUAGE_UNRESOLVED",
+                                    input_path=str(input_path),
+                                    job_dir=str(job_dir),
+                                    chunks_total=len(chunk_specs),
+                                    chunks_cached=cached_count + 1,
+                                    warnings=warnings,
+                                ),
+                                args.json_summary,
+                            )
+                            return 8
+                    else:
+                        _log_err(msg)
+                        _emit_summary(
+                            _make_summary(
+                                status="paused",
+                                exit_code=8,
+                                error_code="LANGUAGE_UNRESOLVED",
+                                input_path=str(input_path),
+                                job_dir=str(job_dir),
+                                chunks_total=len(chunk_specs),
+                                chunks_cached=cached_count + 1,
+                                warnings=warnings,
+                            ),
+                            args.json_summary,
+                        )
+                        return 8
+            save_manifest(job_dir, manifest)
+
+        raw_n, dropped, cues_out = _run_postprocess(
+            chunk_resps=chunk_resps,
+            chunk_specs=chunk_specs,
+            edl=edl,
+            base_start_time=meta.start_time,
+            rms=rms,
+            hop_s=hop_s,
+            thr=thr,
+            language=locked_lang,
+            explicit_prompt=args.prompt,
+            max_line_vw=args.max_line_vw,
+            no_hallucination_filter=args.no_hallucination_filter,
+            srt_path=srt_path,
+            words_json_path=words_path,
+            debug_dir=args.debug_dir,
+            manifest=manifest,
+            warnings=warnings,
+        )
+        for w in warnings:
+            _log_err(f"WARNING: {w}", api_key)
+
+        _cleanup_wav_files(job_dir, args.keep_cache)
+        prune_cache_lru(cache_dir, keep=CACHE_LRU_KEEP, protect_dir=job_dir)
+
+        summary = _make_summary(
+            status="ok",
+            exit_code=0,
+            input_path=str(input_path),
+            srt_path=str(srt_path),
+            words_json_path=str(words_path),
+            job_dir=str(job_dir),
+            language=locked_lang,
+            duration_orig_s=meta.duration,
+            duration_uploaded_s=edl.duration_packed_s,
+            silence_trimmed_ratio=edl.silence_trimmed_ratio,
+            chunks_total=len(chunk_specs),
+            chunks_cached=cached_count,
+            raw_segments=raw_n,
+            dropped_segments=dropped,
+            cues_out=cues_out,
+            warnings=warnings,
+        )
+        _emit_summary(summary, args.json_summary)
+        return 0
+
+    except gc.GroqClientError as exc:
+        _log_err(f"{exc.code}: {exc.message}", api_key)
+        if exc.code == "AUTH_ERROR":
+            ec = 4
+        elif exc.code == "QUOTA_EXHAUSTED":
+            ec = 5
+            _log_err(f"Checkpoint saved in {job_dir}; re-run after cooldown to resume.", api_key)
+        elif exc.code in ("MISSING_WORDS_FIELD", "INVALID_RESPONSE"):
+            ec = 7
+        else:
+            ec = 1
+        _emit_summary(
+            _make_summary(
+                status="error",
+                exit_code=ec,
+                error_code=exc.code,
+                input_path=str(input_path),
+                job_dir=str(job_dir),
+                warnings=warnings,
+            ),
+            args.json_summary,
+        )
+        return ec
+    except ap.AudioPipelineError as exc:
+        ec = 3 if exc.code == "MISSING_FFMPEG" else 1
+        _log_err(f"{exc.code}: {exc.message}", api_key)
+        _emit_summary(
+            _make_summary(
+                status="error",
+                exit_code=ec,
+                error_code=exc.code,
+                input_path=str(input_path),
+                job_dir=str(job_dir),
+                warnings=warnings,
+            ),
+            args.json_summary,
+        )
+        return ec
+    except Exception as exc:  # pragma: no cover - defensive top-level redaction
+        _log_err(f"UNEXPECTED_ERROR: {exc}", api_key)
+        _emit_summary(
+            _make_summary(
+                status="error",
+                exit_code=1,
+                error_code="UNEXPECTED_ERROR",
+                input_path=str(input_path),
+                job_dir=str(job_dir),
+                warnings=warnings,
+            ),
+            args.json_summary,
+        )
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
