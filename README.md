@@ -1,130 +1,77 @@
 # video-transcribe
 
-把本地音视频用 Groq `whisper-large-v3` 转成严格单行的 `.srt` 和逐词时间戳 `.words.json`。全流程在一个 Python 脚本里完成：抽音轨、裁静音、分片上传、过滤幻觉与重复、按视觉宽度断句、校验后导出。
+把电脑里的音频或视频转成字幕，在 Agent 客户端里说一句话就行。
 
-## 边界
+## 怎么转
 
-- 只处理本地音频、视频文件，拒绝 URL 和字幕/文本类输入。
-- 已有 `.srt` 的润色改字交给 `srt-enhancer`，本技能不覆盖、不重写已有字幕。
-- 不下载媒体，不烧录硬字幕，不做翻译。
-- 不在对话、命令或日志里打印 API Key。
-
-## 环境要求
-
-- Python 3.10+
-- `ffmpeg` 和 `ffprobe` 在 `PATH` 中
-- Groq API Key（[免费申请](https://console.groq.com/keys)）
-
-不需要建 `venv`，不安装第三方 Python 包，只用标准库；Windows/macOS/Linux 均可。
-
-## 安装
-
-把整个目录放到 Agent 客户端的技能目录，例如：
-
-```text
-~/.agents/skills/video-transcribe/
-```
-
-目录内需要保留 `SKILL.md`、`scripts/`、`references/`、`assets/`。
-
-## 配置 API Key
-
-优先级：环境变量 `GROQ_API_KEY`，其次 `config.json`。
-
-- Windows：`%APPDATA%\video-transcribe\config.json`
-- macOS/Linux：`~/.config/video-transcribe/config.json`（建议 `chmod 600`）
-
-```json
-{"api_key": "你的Key"}
-```
-
-可选字段 `api_base`（根 URL，默认 `https://api.groq.com`，不要带 `/openai/v1`）。各平台和云端环境的详细引导见 `references/setup-groq-key.md`。
-
-## 使用
-
-在 Agent 客户端里直接让技能处理本地文件：
+在 Agent 客户端里附上文件，或者直接写出文件路径，说要转字幕：
 
 ```text
 把 D:\videos\lecture.mp4 转成字幕。
 ```
 
-也可以直接跑脚本（默认输出到输入文件同目录）：
+完成后，原文件旁边会多出两个字幕文件：`.srt` 是字幕，`.words.json` 记录每个词的时间点，方便后续对齐。原文件不会被改动；如果旁边已经有同名文件，会先问你，确认后才覆盖。
+
+## 安装
+
+复制下面一行在终端或命令行里运行，按提示选择要安装的 Agent 客户端：
 
 ```bash
-python -B "<skill_dir>/scripts/transcribe.py" "<input_path>"
+npx skills add zzh-editor/video-transcribe
 ```
 
-成功时 `stdout` 输出 4 行摘要（有告警加第 5 行）：
+运行这一行需要电脑上装有 Node.js。装好后，在 Agent 客户端里直接说要转字幕即可。也可以手动克隆仓库，把整个目录放进技能目录。
 
-```text
-srt_path: /abs/video.srt
-words_json_path: /abs/video.words.json
-job_dir: /abs/cache/<job_key>
-summary: language=zh duration_orig_s=54.033 duration_uploaded_s=54.033 silence_trimmed_ratio=0.0 chunks=1 cached=0 cues=21 dropped=0/21
+## 准备工作
+
+- Python 3.10 或更高版本
+- `ffmpeg` 和 `ffprobe`（装 `ffmpeg` 时会一起装好）
+- 一个 Groq API Key：[免费申请](https://console.groq.com/keys)
+
+不需要创建虚拟环境，也不需要安装其他 Python 包。
+
+## 配置 Groq API Key
+
+别把 Key 发在聊天里。如果已经误发，去 [Groq Console](https://console.groq.com/keys) 删掉重建。
+
+**Windows**（推荐这种方式，不用重启）
+
+1. 按 `Win+R`，输入 `%APPDATA%` 回车。
+2. 新建文件夹 `video-transcribe`，在里面新建 `config.json`（保存时别存成 `config.json.txt`）。
+3. 整段粘贴下面内容，把引号里的中文换成你的 Key，别加 `<>` 或空格，保存：
+
+```json
+{"api_key":"把这里换成你的Key"}
 ```
 
-## 处理流程
+**macOS**
 
-1. `ffprobe` 校验媒体，抽取 16kHz 单声道 WAV。
-2. RMS 能量分析裁剪静音，按静音区段切分；单片上限 720 秒且不超过 24MB，超限时带重叠兜底切分。
-3. 分片上传 Groq，原始响应缓存在 `<job_dir>`，默认 `--resume` 复用已完成分片。
-4. 清理识别结果：黑名单、重复循环、提示词回声、非语音能量、密度异常、重叠裁剪等；导出前校验时间轴单调、词级对齐和文本拼接不变量。
-5. 按 `--max-line-vw` 视觉宽度断句，输出 UTF-8 无 BOM、单行、单调不重叠的 `.srt` 和 `.words.json`。
-6. 默认删除中间 WAV，缓存 JSON 按 LRU 保留 10 个。
+打开「终端」，整段运行（同样只换引号里的中文）：
 
-## 输出
+```bash
+mkdir -p ~/.config/video-transcribe && printf '{"api_key":"把这里换成你的Key"}\n' > ~/.config/video-transcribe/config.json && chmod 600 ~/.config/video-transcribe/config.json
+```
 
-- `<input_stem>.srt`：序号从 1 开始，`HH:MM:SS,mmm --> HH:MM:SS,mmm`，每条单行，默认视觉宽度上限 50（`F/W` 记 2，其余记 1）。超长不可拆原子保留并给出 `OVERLONG_ATOM_KEPT` 告警。
-- `<input_stem>.words.json`：顶层数组，每段包含 `start`、`end`、`text`、`words`，词级时间戳与 `.srt` 毫秒对齐。
-- 已有同名输出时默认拒绝，确认覆盖后加 `--overwrite`。
+**Linux**
 
-Schema 细节见 `references/output-schema.md`。
+打开终端，整段运行（同样只换引号里的中文）：
 
-## 常用参数
+```bash
+mkdir -p ~/.config/video-transcribe && printf '{"api_key":"把这里换成你的Key"}\n' > ~/.config/video-transcribe/config.json && chmod 600 ~/.config/video-transcribe/config.json
+```
 
-完整列表见 `--help`，常用项：
+**云端远程电脑**（Muse / Dots / Cowork / Codex Cloud）
 
-| 参数 | 作用 |
-| --- | --- |
-| `--output-dir <d>` | 指定输出目录，默认源目录 |
-| `--language <code>` | ISO-639-1 语言码，默认 `auto` |
-| `--max-line-vw <n>` | 单行视觉宽度上限，默认 `50` |
-| `--prompt <s>` | 专名词表提示（少于 224 tokens） |
-| `--overwrite` | 覆盖已有 `.srt` / `.words.json` |
-| `--allow-over-quota` | 有声时长超过 7200 秒时继续 |
-| `--silence-abs-floor <f>` | 静音底噪阈值，默认 `500.0` |
-| `--no-hallucination-filter` | 关闭幻觉过滤 |
-| `--keep-cache` | 保留中间 WAV |
-| `--debug-dir <d>` | 导出 `manifest.json` 和 `cleanup_report.json` |
-| `--no-resume` | 删除并重建任务缓存后重跑 |
-| `--replay-raw <job_dir>` | 不调 API，用缓存原始响应重放后续处理 |
-| `--json-summary` | `stdout` 只输出单条 JSON 摘要 |
+在平台的 Secrets、环境变量或安全连接器里新增 `GROQ_API_KEY`，值填你的 Key（别加 `<>` 或空格），保存。如果提示需要重开会话，重开后继续。
 
-## 退出码
+配好后直接回复我「好了」，就能接着转字幕。
 
-| 码 | 含义 |
-| --- | --- |
-| `0` | 成功（可能带告警，全部静音时输出空字幕） |
-| `1` | 输入/环境/网络/服务端错误，多数可直接重跑复用缓存 |
-| `2` | 参数错误，或输入属于拒收的 URL / 文件类型 |
-| `3` | 缺 `ffmpeg`/`ffprobe`，或 Python 版本过低 |
-| `4` | Key 缺失或鉴权失败，见 `references/setup-groq-key.md` |
-| `5` | 配额耗尽，冷却后重跑会续传 |
-| `6` | 输出文件已存在，确认后加 `--overwrite` |
-| `7` | 响应字段缺失或格式异常，常见于代理剥离 `words` |
-| `8` | 需人工确认的门控暂停（超时长或语言未定） |
+## 它能做什么
 
-排障步骤、代理配置和告警处置见 `references/troubleshooting.md`。
-
-## 交接 `srt-enhancer`
-
-转录完成后可以询问是否调用本地 `srt-enhancer` 润色 `.srt`。只传 `.srt` 绝对路径；修改后的文字不再保证与 `.words.json` 对齐。未安装时给出 [Srt-Enhancer](https://github.com/zzh-editor/Srt-Enhancer) 仓库地址，不自动 clone。
-
-## 参考文档
-
-- `references/setup-groq-key.md`：各平台 API Key 配置
-- `references/troubleshooting.md`：参数、退出码、代理、交接
-- `references/output-schema.md`：`stdout`、JSON 摘要、输出文件与缓存 Schema
+- 处理本地音频和视频，不支持下载链接里的内容。
+- 长音频会自动分段上传，中途失败重跑会接着已完成的部分继续，不用从头再来。
+- 会自动裁掉静音，并过滤识别出的重复句子和幻觉内容。
+- 只生成字幕，不做翻译，也不把字幕烧录进视频。已有字幕想润色改字，可以交给 `srt-enhancer`。
 
 ## 许可
 
